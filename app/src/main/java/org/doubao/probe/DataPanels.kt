@@ -4,14 +4,11 @@ import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.content.ContentUris
 import android.content.Context
-import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.CalendarContract
 import android.provider.ContactsContract
 import android.view.View
-import android.view.ViewGroup
 import android.widget.LinearLayout
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -19,7 +16,7 @@ import java.util.Locale
 
 class ContactsPanel(private val a: MainActivity) : ProbeSection {
 
-    private val card = Ui.card(a, "⑩ 通讯录", "读取前 10 条联系人与手机号")
+    private val card = Ui.card(a, "⑩ 通讯录", "读取前 10 条联系人与手机号（号码打码）")
     private val body = Ui.body(a)
     private val status = Ui.muted(a, "等待读取…")
     private val listBox = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
@@ -34,31 +31,47 @@ class ContactsPanel(private val a: MainActivity) : ProbeSection {
 
     override fun refresh() {
         listBox.removeAllViews()
-        if (a.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
-            status.text = "缺少 READ_CONTACTS 权限"
+        if (!Perms.granted(a, Manifest.permission.READ_CONTACTS)) {
+            status.text = "缺少 READ_CONTACTS，请先在权限中心申请"
             status.setTextColor(android.graphics.Color.parseColor(Ui.WARN))
             return
         }
-        status.setTextColor(android.graphics.Color.parseColor(Ui.TEXT))
-        try {
-            val uri = ContactsContract.CommonDataKinds.Phone.CONTENT_URI
-            val proj = arrayOf(
-                ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
-                ContactsContract.CommonDataKinds.Phone.NUMBER
-            )
-            var count = 0
-            a.contentResolver.query(uri, proj, null, null, null)?.use { c ->
-                while (c.moveToNext() && count < 10) {
-                    val name = c.getString(0) ?: "(无名)"
-                    val number = c.getString(1) ?: ""
-                    listBox.addView(Ui.kv(a, name.take(8), mask(number)))
-                    count++
+        status.setTextColor(android.graphics.Color.parseColor(Ui.MUTED))
+        status.text = "读取中…（后台线程）"
+
+        Bg.io({ load() }) { result ->
+            result.onSuccess { rows ->
+                status.setTextColor(android.graphics.Color.parseColor(Ui.TEXT))
+                status.text = "共 " + rows.first + " 条联系人记录"
+                rows.second.forEach { (name, number) ->
+                    listBox.addView(Ui.kv(a, name.take(8), number))
                 }
-                status.text = "共读到 ${c.count} 条联系人记录，展示前 ${minOf(10, c.count)} 条"
             }
-        } catch (e: Exception) {
-            status.text = "读取失败：" + (e.message ?: e.javaClass.simpleName)
+            result.onFailure { e ->
+                status.setTextColor(android.graphics.Color.parseColor(Ui.BAD))
+                status.text = "读取失败：" + (e.message ?: e.javaClass.simpleName)
+            }
         }
+    }
+
+    /** 返回 (总数, 前 10 条) */
+    private fun load(): Pair<Int, List<Pair<String, String>>> {
+        val uri = ContactsContract.CommonDataKinds.Phone.CONTENT_URI
+        val proj = arrayOf(
+            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+            ContactsContract.CommonDataKinds.Phone.NUMBER
+        )
+        val out = ArrayList<Pair<String, String>>()
+        var total = 0
+        a.contentResolver.query(uri, proj, null, null, null)?.use { c ->
+            total = c.count
+            var i = 0
+            while (c.moveToNext() && i < 10) {
+                out.add((c.getString(0) ?: "(无名)") to mask(c.getString(1) ?: ""))
+                i++
+            }
+        }
+        return total to out
     }
 
     private fun mask(n: String): String =
@@ -82,35 +95,54 @@ class CalendarPanel(private val a: MainActivity) : ProbeSection {
 
     override fun refresh() {
         listBox.removeAllViews()
-        if (a.checkSelfPermission(Manifest.permission.READ_CALENDAR) != PackageManager.PERMISSION_GRANTED) {
-            status.text = "缺少 READ_CALENDAR 权限"
+        if (!Perms.granted(a, Manifest.permission.READ_CALENDAR)) {
+            status.text = "缺少 READ_CALENDAR，请先在权限中心申请"
             status.setTextColor(android.graphics.Color.parseColor(Ui.WARN))
             return
         }
-        status.setTextColor(android.graphics.Color.parseColor(Ui.TEXT))
-        try {
-            val proj = arrayOf(
-                CalendarContract.Events.TITLE,
-                CalendarContract.Events.DTSTART
-            )
-            var shown = 0
-            a.contentResolver.query(
-                CalendarContract.Events.CONTENT_URI, proj, null, null,
-                CalendarContract.Events.DTSTART + " DESC"
-            )?.use { c ->
-                while (c.moveToNext() && shown < 8) {
-                    val title = c.getString(0) ?: "(无标题)"
-                    val start = c.getLong(1)
-                    val fmt = SimpleDateFormat("MM-dd HH:mm", Locale.US)
-                    val line = (if (start > 0) fmt.format(Date(start)) else "无时间") + "  " + title
-                    listBox.addView(Ui.label(a, line, 11.5f, Ui.TEXT, false))
-                    shown++
+        status.setTextColor(android.graphics.Color.parseColor(Ui.MUTED))
+        status.text = "读取中…（后台线程）"
+
+        Bg.io({ load() }) { result ->
+            result.onSuccess { r ->
+                status.setTextColor(android.graphics.Color.parseColor(Ui.TEXT))
+                status.text = "共 ${r.first} 个事件"
+                if (r.second.isEmpty()) listBox.addView(Ui.muted(a, "没有读到事件（可能本机没有日历账号）"))
+                r.second.forEach { line ->
+                    val tv = Ui.label(a, line, 11.5f, Ui.TEXT, false)
+                    tv.setPadding(0, Ui.dp(a, 3f), 0, 0)
+                    listBox.addView(tv)
                 }
-                status.text = "共 ${c.count} 个事件，展示前 $shown 个"
             }
-        } catch (e: Exception) {
-            status.text = "读取失败：" + (e.message ?: e.javaClass.simpleName)
+            result.onFailure { e ->
+                status.setTextColor(android.graphics.Color.parseColor(Ui.BAD))
+                status.text = "读取失败：" + (e.message ?: e.javaClass.simpleName)
+            }
         }
+    }
+
+    private fun load(): Pair<Int, List<String>> {
+        val proj = arrayOf(
+            CalendarContract.Events.TITLE,
+            CalendarContract.Events.DTSTART
+        )
+        val out = ArrayList<String>()
+        var total = 0
+        a.contentResolver.query(
+            CalendarContract.Events.CONTENT_URI, proj, null, null,
+            CalendarContract.Events.DTSTART + " DESC"
+        )?.use { c ->
+            total = c.count
+            var i = 0
+            val fmt = SimpleDateFormat("MM-dd HH:mm", Locale.US)
+            while (c.moveToNext() && i < 8) {
+                val title = c.getString(0) ?: "(无标题)"
+                val start = c.getLong(1)
+                out.add((if (start > 0) fmt.format(Date(start)) else "无时间") + "  " + title)
+                i++
+            }
+        }
+        return total to out
     }
 }
 
@@ -132,11 +164,11 @@ class NotificationPanel(private val a: MainActivity) : ProbeSection {
 
     private fun granted(): Boolean =
         Build.VERSION.SDK_INT < 33 ||
-            a.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+            Perms.granted(a, Manifest.permission.POST_NOTIFICATIONS)
 
     private fun notifyTest() {
         if (!granted()) {
-            status.text = "缺少 POST_NOTIFICATIONS 权限，请先在权限中心申请"
+            status.text = "缺少 POST_NOTIFICATIONS，请先在权限中心申请"
             status.setTextColor(android.graphics.Color.parseColor(Ui.WARN))
             return
         }
@@ -170,5 +202,8 @@ class NotificationPanel(private val a: MainActivity) : ProbeSection {
 
     override fun refresh() {
         status.text = if (granted()) "通知权限已就绪，可发送测试通知。" else "尚未授予通知权限。"
+        status.setTextColor(
+            android.graphics.Color.parseColor(if (granted()) Ui.TEXT else Ui.WARN)
+        )
     }
 }

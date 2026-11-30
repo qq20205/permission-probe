@@ -4,7 +4,6 @@ import android.Manifest
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.location.Location
@@ -27,7 +26,7 @@ import java.util.Locale
 
 class CameraPanel(private val a: MainActivity) : ProbeSection {
 
-    private val card = Ui.card(a, "⑦ 相机拍照", "调起系统相机拍一张，再通过 MediaStore 读回来显示")
+    private val card = Ui.card(a, "⑦ 相机拍照", "建 MediaStore 输出 URI，调系统相机拍照后回读显示")
     private val body = Ui.body(a)
     private val status = Ui.muted(a, "点下方按钮调起相机")
     private val preview = ImageView(a)
@@ -55,38 +54,52 @@ class CameraPanel(private val a: MainActivity) : ProbeSection {
                 if (u != null) show(u) else status.text = "拍照结果为空（未拿到输出 URI）"
             } else {
                 status.text = "已取消拍照"
+                pendingUri?.let { cleanup(it) }
+                pendingUri = null
             }
         }
     }
 
     override fun view(): View = card
 
+    /** Android 7~9 需要写权限才能真正写入 MediaStore */
+    private fun canWrite(): Boolean =
+        if (Build.VERSION.SDK_INT <= 28) Perms.granted(a, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        else true
+
     private fun shoot() {
-        if (a.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            status.text = "缺少 CAMERA 权限，请先在权限中心申请"
+        if (!Perms.granted(a, Manifest.permission.CAMERA)) {
+            status.text = "缺少 CAMERA，请先在权限中心申请"
             status.setTextColor(android.graphics.Color.parseColor(Ui.WARN))
             return
         }
+        if (!canWrite()) {
+            status.text = "Android ${Build.VERSION.RELEASE} 上保存照片还需要 WRITE_EXTERNAL_STORAGE，请先在权限中心申请"
+            status.setTextColor(android.graphics.Color.parseColor(Ui.WARN))
+            return
+        }
+
+        val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+
         val values = ContentValues()
         values.put(MediaStore.Images.Media.DISPLAY_NAME, "probe_" + System.currentTimeMillis() + ".jpg")
         values.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
         if (Build.VERSION.SDK_INT >= 29) {
             values.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/PermissionProbe")
         }
+
         val uri = try {
             a.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
         } catch (e: Exception) {
             status.text = "创建媒体记录失败：" + e.message
             return
         }
-
         if (uri == null) {
             status.text = "创建媒体记录失败（MediaStore 返回空）"
             return
         }
         pendingUri = uri
 
-        val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
         intent.putExtra(MediaStore.EXTRA_OUTPUT, uri)
         intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
         try {
@@ -95,26 +108,39 @@ class CameraPanel(private val a: MainActivity) : ProbeSection {
             status.text = "已调起相机，拍完回来会自动加载…"
         } catch (e: Exception) {
             status.text = "相机不可用：" + (e.message ?: e.javaClass.simpleName)
+            cleanup(uri)
         }
     }
 
     private fun show(uri: Uri) {
-        try {
+        Bg.io({
             val opts = BitmapFactory.Options()
             opts.inSampleSize = 2
             var bmp: Bitmap? = null
             a.contentResolver.openInputStream(uri)?.use { ins ->
                 bmp = BitmapFactory.decodeStream(ins, null, opts)
             }
-            if (bmp != null) {
-                preview.setImageBitmap(bmp)
-                status.setTextColor(android.graphics.Color.parseColor(Ui.OK))
-                status.text = "已拍下并读回：" + uri
-            } else {
-                status.text = "读取照片失败"
+            bmp
+        }) { result ->
+            result.onSuccess { bmp ->
+                if (bmp != null) {
+                    preview.setImageBitmap(bmp)
+                    status.setTextColor(android.graphics.Color.parseColor(Ui.OK))
+                    status.text = "已拍下并读回：" + uri
+                } else {
+                    status.text = "读取照片失败（可能相机未真正写入文件）"
+                }
             }
+            result.onFailure { e ->
+                status.text = "读取照片异常：" + (e.message ?: e.javaClass.simpleName)
+            }
+        }
+    }
+
+    private fun cleanup(uri: Uri) {
+        try {
+            a.contentResolver.delete(uri, null, null)
         } catch (e: Exception) {
-            status.text = "读取照片异常：" + (e.message ?: e.javaClass.simpleName)
         }
     }
 
@@ -131,9 +157,11 @@ class RecorderPanel(private val a: MainActivity) : ProbeSection {
     private val btn = Ui.button(a, "录 4 秒并回放", true)
 
     private var recorder: MediaRecorder? = null
-    private var outFile: File? = null
     private var player: MediaPlayer? = null
+    private var recording = false
     private val handler = Handler(Looper.getMainLooper())
+
+    private val stopTask = Runnable { stopAndPlay() }
 
     init {
         body.addView(status)
@@ -145,15 +173,18 @@ class RecorderPanel(private val a: MainActivity) : ProbeSection {
     override fun view(): View = card
 
     private fun start() {
-        if (a.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            status.text = "缺少 RECORD_AUDIO 权限，请先在权限中心申请"
+        if (!Perms.granted(a, Manifest.permission.RECORD_AUDIO)) {
+            status.text = "缺少 RECORD_AUDIO，请先在权限中心申请"
             status.setTextColor(android.graphics.Color.parseColor(Ui.WARN))
             return
         }
+        if (recording) {
+            status.text = "正在录音中，请等待 4 秒结束"
+            return
+        }
         stopPlayback()
-        val f = File(a.cacheDir, "probe_record.m4a")
-        outFile = f
 
+        val f = File(a.cacheDir, "probe_record.m4a")
         try {
             @Suppress("DEPRECATION")
             val r = MediaRecorder()
@@ -168,31 +199,32 @@ class RecorderPanel(private val a: MainActivity) : ProbeSection {
             r.start()
         } catch (e: Exception) {
             status.text = "启动录音失败：" + (e.message ?: e.javaClass.simpleName)
+            releaseRecorder()
             return
         }
 
+        recording = true
+        btn.text = "录音中…"
         status.setTextColor(android.graphics.Color.parseColor(Ui.ACCENT))
         status.text = "录音中… 4 秒后自动停止"
-        handler.postDelayed({ stopAndPlay() }, 4000)
+        handler.postDelayed(stopTask, 4000)
     }
 
     private fun stopAndPlay() {
+        recording = false
+        btn.text = "录 4 秒并回放"
         try {
             recorder?.stop()
         } catch (e: Exception) {
         }
-        try {
-            recorder?.release()
-        } catch (e: Exception) {
-        }
-        recorder = null
+        releaseRecorder()
 
-        val f = outFile
-        if (f == null || !f.exists()) {
-            status.text = "录音文件不存在"
+        val f = File(a.cacheDir, "probe_record.m4a")
+        if (!f.exists() || f.length() == 0L) {
+            status.text = "录音文件不存在或为空"
             return
         }
-        status.text = "录音完成，${MediaUtil.humanSize(f.length())}，正在回放…"
+        status.text = "录音完成 ${MediaUtil.humanSize(f.length())}，正在回放…"
 
         try {
             val mp = MediaPlayer()
@@ -209,6 +241,14 @@ class RecorderPanel(private val a: MainActivity) : ProbeSection {
         }
     }
 
+    private fun releaseRecorder() {
+        try {
+            recorder?.release()
+        } catch (e: Exception) {
+        }
+        recorder = null
+    }
+
     private fun stopPlayback() {
         try {
             player?.stop()
@@ -222,13 +262,23 @@ class RecorderPanel(private val a: MainActivity) : ProbeSection {
     }
 
     override fun onPause() {
+        handler.removeCallbacks(stopTask)
+        if (recording) {
+            recording = false
+            try {
+                recorder?.stop()
+            } catch (e: Exception) {
+            }
+            releaseRecorder()
+            btn.text = "录 4 秒并回放"
+        }
         stopPlayback()
     }
 }
 
 class LocationPanel(private val a: MainActivity) : ProbeSection {
 
-    private val card = Ui.card(a, "⑨ 定位", "读取最后已知位置，并发起一次实时定位更新")
+    private val card = Ui.card(a, "⑨ 定位", "读取各 Provider 缓存位置，并发起一次实时定位")
     private val body = Ui.body(a)
     private val status = Ui.muted(a, "点下方按钮读取位置")
     private val info = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
@@ -247,8 +297,8 @@ class LocationPanel(private val a: MainActivity) : ProbeSection {
     override fun view(): View = card
 
     private fun hasPerm(): Boolean =
-        a.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
-            a.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        Perms.granted(a, Manifest.permission.ACCESS_FINE_LOCATION) ||
+            Perms.granted(a, Manifest.permission.ACCESS_COARSE_LOCATION)
 
     private fun locate() {
         info.removeAllViews()
@@ -264,9 +314,19 @@ class LocationPanel(private val a: MainActivity) : ProbeSection {
         }
 
         status.setTextColor(android.graphics.Color.parseColor(Ui.TEXT))
-        status.text = "定位服务开关：" + (if (m.isProviderEnabled(LocationManager.GPS_PROVIDER)) "GPS 已开" else "GPS 关闭")
+        val gpsOn = try {
+            m.isProviderEnabled(LocationManager.GPS_PROVIDER)
+        } catch (e: Exception) {
+            false
+        }
+        status.text = "定位服务：GPS " + (if (gpsOn) "已开启" else "已关闭")
 
-        val providers = m.allProviders
+        val providers = try {
+            m.allProviders
+        } catch (e: Exception) {
+            emptyList<String>()
+        }
+
         providers.forEach { p ->
             var last: Location? = null
             try {
@@ -274,15 +334,25 @@ class LocationPanel(private val a: MainActivity) : ProbeSection {
             } catch (e: SecurityException) {
             } catch (e: Exception) {
             }
-            val txt = if (last == null) "无缓存位置" else
-                String.format(Locale.US, "%.6f, %.6f  ±%.0fm", last.latitude, last.longitude, last.accuracy)
+            val txt = if (last == null) "无缓存位置" else String.format(
+                Locale.US, "%.6f, %.6f  ±%.0fm", last.latitude, last.longitude, last.accuracy
+            )
             info.addView(Ui.kv(a, p, txt))
         }
 
-        val provider = if (m.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-            LocationManager.GPS_PROVIDER
-        } else {
-            LocationManager.NETWORK_PROVIDER
+        val provider = try {
+            when {
+                m.isProviderEnabled(LocationManager.GPS_PROVIDER) -> LocationManager.GPS_PROVIDER
+                m.isProviderEnabled(LocationManager.NETWORK_PROVIDER) -> LocationManager.NETWORK_PROVIDER
+                else -> null
+            }
+        } catch (e: Exception) {
+            null
+        }
+
+        if (provider == null) {
+            status.text = status.text.toString() + "\nGPS 与网络定位都不可用，请到系统设置打开定位"
+            return
         }
 
         try {
@@ -308,13 +378,13 @@ class LocationPanel(private val a: MainActivity) : ProbeSection {
                 override fun onProviderDisabled(provider: String) {}
                 override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
             }, Looper.getMainLooper())
-            status.text = status.text.toString() + "\n已请求一次实时定位（$provider），等待中…"
+            status.text = status.text.toString() + "\n已请求一次定位（$provider），等待中…"
         } catch (e: Exception) {
-            status.text = status.text.toString() + "\n实时定位请求失败：" + (e.message ?: e.javaClass.simpleName)
+            status.text = status.text.toString() + "\n定位请求失败：" + (e.message ?: e.javaClass.simpleName)
         }
     }
 
     override fun refresh() {
-        if (hasPerm()) btn.text = "重新读取位置"
+        btn.text = if (hasPerm()) "重新读取位置" else "读取位置"
     }
 }
